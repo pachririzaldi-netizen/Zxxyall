@@ -123,7 +123,7 @@ static void __iomem *g_apmixed_va;
 
 #define POSDIV_2_MAX_FREQ  1750000U
 #define POSDIV_4_MIN_FREQ  375000U
-#define VGPU_MAX_VOLT      135000U
+#define VGPU_MAX_VOLT      100000U
 #define VGPU_MIN_VOLT      50000U
 
 #define GPU_OPP_MAX 72
@@ -1011,6 +1011,10 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 
 	freq_qos_remove_request(&qos_req);
 
+	down_write(&policy->rwsem);
+	__cpufreq_driver_target(policy, use_khz, CPUFREQ_RELATION_H);
+	up_write(&policy->rwsem);
+
 	if (patch_em_table(rep_cpu, use_khz))
 		pr_warn("oc_mt6789: cpu%u has no EM perf domain — cooling device may still pin stock max\n",
 			rep_cpu);
@@ -1192,6 +1196,7 @@ static int cpu_min_khz_set(unsigned int rep_cpu, unsigned int *requested,
 
 	*requested = khz;
 	policy->min = khz;
+	__cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
 	up_write(&policy->rwsem);
 
 	mutex_unlock(&oc_lock);
@@ -1371,6 +1376,11 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 
 	if (policy->min > policy->max)
 		policy->min = policy->max;
+
+	if (have_orig && target_khz && policy->governor &&
+	    !strcmp(policy->governor->name, "performance") &&
+	    policy->cur < target_khz)
+		__cpufreq_driver_target(policy, target_khz, CPUFREQ_RELATION_H);
 
 	guardian_reassert_voltage(policy, rep_cpu);
 	up_write(&policy->rwsem);
