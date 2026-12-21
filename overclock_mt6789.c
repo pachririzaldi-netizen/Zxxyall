@@ -123,7 +123,7 @@ static void __iomem *g_apmixed_va;
 
 #define POSDIV_2_MAX_FREQ  1750000U
 #define POSDIV_4_MIN_FREQ  375000U
-#define VGPU_MAX_VOLT      100000U
+#define VGPU_MAX_VOLT      135000U
 #define VGPU_MIN_VOLT      50000U
 
 #define GPU_OPP_MAX 72
@@ -210,16 +210,18 @@ static __nocfi void gpu_pll_work_fn(struct work_struct *work)
 
 	if (atomic_read(&oc_mt6789_suspended))
 		return;
+
+	mutex_lock(&oc_lock);
 	if (!g_gpu_oc_active || !g_apmixed_va || !sym_gpufreq_get_working_table)
-		return;
+		goto out;
 
 	idx = atomic_read(&g_last_commit_idx);
 	if (idx < 0 || idx >= GPU_OPP_MAX || !g_gpu_patched[idx])
-		return;
+		goto out;
 
 	wt = (struct gpufreq_opp_info *)sym_gpufreq_get_working_table(TARGET_GPU);
 	if (!wt)
-		return;
+		goto out;
 
 	freq_new = wt[idx].freq;
 	freq_old = g_last_pll_freq ? g_last_pll_freq : g_gpu_orig[idx].freq;
@@ -229,6 +231,9 @@ static __nocfi void gpu_pll_work_fn(struct work_struct *work)
 	else
 		snprintf(gpu_oc_result, sizeof(gpu_oc_result),
 			 "FAIL: PLL write refused (idx=%d) — OC not applied to PLL", idx);
+
+out:
+	mutex_unlock(&oc_lock);
 }
 
 static __nocfi int gpu_patch_one_index(struct gpufreq_opp_info *wt,
@@ -408,6 +413,7 @@ static int lazy_map_hw(void)
 
 static int gpu_oc_apply_set(const char *val, const struct kernel_param *kpp)
 {
+	unsigned int use_vsram;
 	int v, ret;
 
 	ret = kstrtoint(val, 0, &v);
@@ -447,16 +453,15 @@ static int gpu_oc_apply_set(const char *val, const struct kernel_param *kpp)
 			 gpu_target_volt, VGPU_MIN_VOLT, VGPU_MAX_VOLT);
 		goto out;
 	}
-	if (gpu_target_vsram == 0)
-		gpu_target_vsram = gpu_target_volt;
-	if (gpu_target_vsram < VGPU_MIN_VOLT || gpu_target_vsram > VGPU_MAX_VOLT) {
+	use_vsram = gpu_target_vsram ? gpu_target_vsram : gpu_target_volt;
+	if (use_vsram < VGPU_MIN_VOLT || use_vsram > VGPU_MAX_VOLT) {
 		snprintf(gpu_oc_result, sizeof(gpu_oc_result),
 			 "FAIL: vsram %u out of [%u, %u] mV*100",
-			 gpu_target_vsram, VGPU_MIN_VOLT, VGPU_MAX_VOLT);
+			 use_vsram, VGPU_MIN_VOLT, VGPU_MAX_VOLT);
 		goto out;
 	}
 
-	ret = gpu_patch_working_table(gpu_target_khz, gpu_target_volt, gpu_target_vsram);
+	ret = gpu_patch_working_table(gpu_target_khz, gpu_target_volt, use_vsram);
 	if (ret)
 		goto out;
 
@@ -1328,6 +1333,8 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 {
 	struct cpufreq_policy *policy;
 	unsigned int min_khz;
+	bool need_write = false;
+	bool need_perf_latch = false;
 
 	int policy_idx = cpu_policy_index(rep_cpu);
 	bool voltage_guard_active = false;
@@ -1337,7 +1344,7 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 	 * completely passive unless an OC target, min-frequency request, or
 	 * active voltage-follow guard actually needs reassertion.
 	 */
-	if (cpu_volt_reassert) {
+	if (cpu_volt_reassert && cpu_volt_write_enable) {
 		if (policy_idx >= 0)
 			voltage_guard_active = cpu_policy_voltage_active[policy_idx];
 		else if (rep_cpu == cpu_ll_rep_cpu)
@@ -1355,6 +1362,36 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 	policy = cpufreq_cpu_get(rep_cpu);
 	if (!policy)
 		return;
+
+	/* Fast read-only check to avoid write-locking policy->rwsem 20x/sec
+	 * when limits and frequency are already in the expected state. */
+	down_read(&policy->rwsem);
+	if (have_orig && target_khz &&
+	    (policy->max != target_khz || policy->cpuinfo.max_freq != target_khz))
+		need_write = true;
+	if (requested_min) {
+		unsigned int eff_max = (have_orig && target_khz) ? target_khz : policy->max;
+
+		min_khz = requested_min;
+		if (min_khz > eff_max)
+			min_khz = eff_max;
+		if (min_khz < policy->cpuinfo.min_freq)
+			min_khz = policy->cpuinfo.min_freq;
+		if (policy->min != min_khz)
+			need_write = true;
+	}
+	if (policy->min > policy->max)
+		need_write = true;
+	if (have_orig && target_khz && policy->governor &&
+	    !strcmp(policy->governor->name, "performance") &&
+	    policy->cur < target_khz)
+		need_perf_latch = true;
+	up_read(&policy->rwsem);
+
+	if (!need_write && !need_perf_latch && !voltage_guard_active) {
+		cpufreq_cpu_put(policy);
+		return;
+	}
 
 	down_write(&policy->rwsem);
 
@@ -1390,31 +1427,33 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 static int guardian_thread_fn(void *unused)
 {
 	while (!kthread_should_stop()) {
-		mutex_lock(&oc_lock);
-		{
-			unsigned int i;
-			bool dynamic_active = false;
-			for (i = 0; i < cpu_policy_count; i++)
-				if (cpu_policy_have_orig[i]) dynamic_active = true;
-			if (dynamic_active) {
+		if (!atomic_read(&oc_mt6789_suspended)) {
+			mutex_lock(&oc_lock);
+			{
+				unsigned int i;
+				bool dynamic_active = false;
 				for (i = 0; i < cpu_policy_count; i++)
-					guardian_check_one(cpu_policy_reps[i], cpu_policy_targets[i],
-						cpu_policy_orig_khz[i], cpu_policy_have_orig[i],
-						i == 0 ? g_ll_requested_min_khz :
-						(i == 1 ? g_b_requested_min_khz :
-						(i == 2 ? g_prime_requested_min_khz : 0)));
-			} else {
-				guardian_check_one(cpu_ll_rep_cpu, cpu_ll_target_khz, g_ll_orig_khz,
-					g_ll_have_orig, g_ll_requested_min_khz);
-				guardian_check_one(cpu_b_rep_cpu, cpu_b_target_khz, g_b_orig_khz,
-					g_b_have_orig, g_b_requested_min_khz);
-				if (cpu_policy_count >= 3)
-					guardian_check_one(cpu_prime_rep_cpu, cpu_prime_target_khz,
-						cpu_policy_orig_khz[2], cpu_policy_have_orig[2],
-						g_prime_requested_min_khz);
+					if (cpu_policy_have_orig[i]) dynamic_active = true;
+				if (dynamic_active) {
+					for (i = 0; i < cpu_policy_count; i++)
+						guardian_check_one(cpu_policy_reps[i], cpu_policy_targets[i],
+							cpu_policy_orig_khz[i], cpu_policy_have_orig[i],
+							i == 0 ? g_ll_requested_min_khz :
+							(i == 1 ? g_b_requested_min_khz :
+							(i == 2 ? g_prime_requested_min_khz : 0)));
+				} else {
+					guardian_check_one(cpu_ll_rep_cpu, cpu_ll_target_khz, g_ll_orig_khz,
+						g_ll_have_orig, g_ll_requested_min_khz);
+					guardian_check_one(cpu_b_rep_cpu, cpu_b_target_khz, g_b_orig_khz,
+						g_b_have_orig, g_b_requested_min_khz);
+					if (cpu_policy_count >= 3)
+						guardian_check_one(cpu_prime_rep_cpu, cpu_prime_target_khz,
+							cpu_policy_orig_khz[2], cpu_policy_have_orig[2],
+							g_prime_requested_min_khz);
+				}
 			}
+			mutex_unlock(&oc_lock);
 		}
-		mutex_unlock(&oc_lock);
 		msleep_interruptible(GUARDIAN_POLL_MS);
 	}
 	return 0;
@@ -1478,7 +1517,7 @@ static void dump_one_cpu(int cpu, char *buf, size_t *off, size_t bufsize,
 			i, mark, sw_freq, hw_freq, hw_volt, match);
 
 		if (*off >= bufsize - 128)
-			return;
+			break;
 		}
 	}
 
