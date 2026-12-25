@@ -194,6 +194,10 @@ module_param(gpu_dyn_enter_ticks, uint, 0644);
 MODULE_PARM_DESC(gpu_dyn_enter_ticks, "Consecutive polls above high EMA load before boosting (default 6 ~= 300ms)");
 module_param(gpu_dyn_exit_ticks, uint, 0644);
 MODULE_PARM_DESC(gpu_dyn_exit_ticks, "Consecutive polls below low EMA load before releasing (default 80 ~= 4s)");
+static unsigned int gpu_dyn_floor_idx = 37;
+static bool         g_gpu_floor_applied;
+module_param(gpu_dyn_floor_idx, uint, 0644);
+MODULE_PARM_DESC(gpu_dyn_floor_idx, "GPU floor OPP index while gpu_dyn_boost is active (37=stock/off, 25=700MHz, 16=801MHz)");
 
 /* Optional kernel-level dynamic DDR / memory bus boost (mtk-dvfsrc, off by default).
  * Safe single-owner design: userspace only flips atomic_t g_ddr_dyn_want;
@@ -595,8 +599,8 @@ MODULE_PARM_DESC(gpu_oc_apply, "Write 1 to apply gpu_target_khz/volt/vsram to OP
  * Strictly NOT applied on boot/load; write 1 to gpu_curve_apply to activate, 0 to restore.
  * Hard safety cap: volt must be < 120000 (1.20 V). */
 #define GPU_CURVE_MAX_VOLT 119375U
-static char gpu_curve_spec[256] =
-	"1600:97500,1525:94375,1400:89375,1300:85000,1200:80625,1100:76250,1003:72500";
+static char gpu_curve_spec[512] =
+	"1600:97500,1525:90000,1400:82500,1300:80000,1200:77500,1100:76250,1003:72500";
 static int gpu_curve_apply;
 
 module_param_string(gpu_curve_spec, gpu_curve_spec, sizeof(gpu_curve_spec), 0644);
@@ -605,7 +609,7 @@ MODULE_PARM_DESC(gpu_curve_spec, "GPU multi-OPP curve MHz:volt CSV for idx0..idx
 static __nocfi int gpu_curve_apply_set(const char *val, const struct kernel_param *kpp)
 {
 	struct gpufreq_opp_info *wt, *st = NULL;
-	char buf[256];
+	char buf[512];
 	char *cursor = buf;
 	char *tok;
 	int mode = 0, n, idx = 0, patched = 0, ret;
@@ -1665,6 +1669,10 @@ static __nocfi bool ski_resolve_helpers(void);
 
 static __nocfi void gpu_dyn_release_locked(void)
 {
+	if (g_gpu_floor_applied && ski_custom_boost) {
+		ski_custom_boost(37);
+		g_gpu_floor_applied = false;
+	}
 	if (!g_gpu_dyn_boosted)
 		return;
 	if (sym_gpufreq_fix_opp)
@@ -1723,9 +1731,15 @@ static __nocfi void gpu_dyn_boost_tick(unsigned int *upbound_tick, unsigned int 
 
 	/* Faster ceiling guard while boosted (~500ms) vs idle (~2s) */
 	guard_period = g_gpu_dyn_boosted ? 10 : 40;
-	if (((*upbound_tick)++ % guard_period == 0) && ski_custom_upbound) {
-		if (!ski_get_ceiling || !ski_get_ceiling(&ceil_idx) || ceil_idx != 0)
-			ski_custom_upbound(0);
+	if (((*upbound_tick)++ % guard_period == 0)) {
+		if (ski_custom_upbound) {
+			if (!ski_get_ceiling || !ski_get_ceiling(&ceil_idx) || ceil_idx != 0)
+				ski_custom_upbound(0);
+		}
+		if (g_gpu_dyn_boosted && ski_custom_boost && gpu_dyn_floor_idx < 37) {
+			ski_custom_boost((int)gpu_dyn_floor_idx);
+			g_gpu_floor_applied = true;
+		}
 	}
 
 	if (!ski_get_loading || !sym_gpufreq_fix_opp)
@@ -1754,6 +1768,10 @@ static __nocfi void gpu_dyn_boost_tick(unsigned int *upbound_tick, unsigned int 
 			if (++high_ticks >= enter_n) {
 				if (ski_custom_upbound)
 					ski_custom_upbound(0);
+				if (ski_custom_boost && gpu_dyn_floor_idx < 37) {
+					ski_custom_boost((int)gpu_dyn_floor_idx);
+					g_gpu_floor_applied = true;
+				}
 				sym_gpufreq_fix_opp(0);
 				g_gpu_dyn_boosted = true;
 				high_ticks = 0;
