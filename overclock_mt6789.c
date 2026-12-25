@@ -144,6 +144,46 @@ MODULE_PARM_DESC(gpu_target_vsram, "GPU vsram mV*100 (0=same as volt)");
 module_param_string(gpu_oc_result, gpu_oc_result, sizeof(gpu_oc_result), 0444);
 MODULE_PARM_DESC(gpu_oc_result, "GPU OC status (read-only)");
 
+/* Optional kernel-level dynamic GPU boost to idx0 (off by default). */
+static unsigned int gpu_dyn_boost;
+static unsigned int gpu_dyn_boost_high = 75;
+static unsigned int gpu_dyn_boost_low  = 45;
+static bool         g_gpu_dyn_boosted;
+
+typedef int (*fn_gpu_fix_opp_t)(int);
+typedef int (*fn_gpu_commit_t)(enum gpufreq_target, int);
+static fn_gpu_fix_opp_t sym_gpufreq_fix_opp;
+static fn_gpu_commit_t  sym_gpufreq_commit;
+
+static void gpu_dyn_release(void);
+
+static int gpu_dyn_boost_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	gpu_dyn_boost = v ? 1 : 0;
+	if (!gpu_dyn_boost)
+		gpu_dyn_release();
+	return 0;
+}
+static int gpu_dyn_boost_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", gpu_dyn_boost);
+}
+static const struct kernel_param_ops gpu_dyn_boost_ops = {
+	.set = gpu_dyn_boost_set,
+	.get = gpu_dyn_boost_get,
+};
+module_param_cb(gpu_dyn_boost, &gpu_dyn_boost_ops, &gpu_dyn_boost, 0644);
+MODULE_PARM_DESC(gpu_dyn_boost, "1=dynamic GPU boost to idx0 when load>=high, release to DVFS when load<low");
+module_param(gpu_dyn_boost_high, uint, 0644);
+MODULE_PARM_DESC(gpu_dyn_boost_high, "GPU load % threshold to enter idx0 boost (default 75)");
+module_param(gpu_dyn_boost_low, uint, 0644);
+MODULE_PARM_DESC(gpu_dyn_boost_low, "GPU load % threshold to exit idx0 boost (default 45)");
+
 static DEFINE_MUTEX(oc_lock);
 
 static bool                     g_gpu_patched[GPU_OPP_MAX];
@@ -435,6 +475,7 @@ static int gpu_oc_apply_set(const char *val, const struct kernel_param *kpp)
 
 	if (gpu_target_khz == 0) {
 		cancel_delayed_work_sync(&g_gpu_pll_work);
+		gpu_dyn_release();
 		gpu_restore_working_table();
 		g_gpu_oc_active = false;
 		snprintf(gpu_oc_result, sizeof(gpu_oc_result), "OK: GPU OC disabled, stock restored");
@@ -643,7 +684,7 @@ static int discover_cpu_policy_representatives(void)
 
 #define MAX_OC_PERCENT_OVER_STOCK  80
 
-#define MAX_OC_ABSOLUTE_KHZ  2704000U
+#define MAX_OC_ABSOLUTE_KHZ  3000000U
 
 static unsigned int cpu_ll_target_khz = 0; /* exposed as cpu_little_target_khz */
 static unsigned int cpu_b_target_khz  = 0; /* exposed as cpu_big_target_khz */
@@ -988,6 +1029,8 @@ static int patch_cluster_idx0(unsigned int rep_cpu, unsigned int target_khz,
 		raw = (raw & ~LUT_FREQ) | FIELD_PREP(LUT_FREQ, use_khz / 1000);
 	}
 	writel_relaxed(raw, c->reg_bases[REG_FREQ_LUT_TABLE]);
+	wmb();
+	(void)readl_relaxed(c->reg_bases[REG_FREQ_LUT_TABLE]);
 	if (policy_idx >= 0) {
 		cpu_policy_applied_volt[policy_idx] = new_volt;
 		cpu_policy_voltage_active[policy_idx] =
@@ -1280,6 +1323,10 @@ MODULE_PARM_DESC(cpu_prime_min_khz,
 		  "Requested Prime minimum KHz; active only when three CPU policies are detected");
 
 #define GUARDIAN_POLL_MS  50
+#define GUARDIAN_IDLE_MS  200
+static unsigned int guardian_poll_ms = GUARDIAN_POLL_MS;
+module_param(guardian_poll_ms, uint, 0644);
+MODULE_PARM_DESC(guardian_poll_ms, "Active guardian poll interval in ms (clamped 20..500, default 50)");
 
 static struct task_struct *g_guardian_thread;
 
@@ -1424,8 +1471,76 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 	cpufreq_cpu_put(policy);
 }
 
+typedef bool (*fn_ski_loading_t)(unsigned int *);
+typedef bool (*fn_ski_limit_t)(unsigned int);
+static fn_ski_loading_t ski_get_loading;
+static fn_ski_limit_t   ski_custom_upbound;
+static __nocfi bool ski_resolve_helpers(void);
+
+static __nocfi void gpu_dyn_release(void)
+{
+	if (!g_gpu_dyn_boosted)
+		return;
+	if (sym_gpufreq_fix_opp)
+		sym_gpufreq_fix_opp(-1);
+	g_gpu_dyn_boosted = false;
+}
+
+static __nocfi void gpu_dyn_boost_tick(unsigned int *upbound_tick, unsigned int *low_ticks)
+{
+	unsigned int load = 0;
+
+	if (!g_gpu_oc_active || !gpu_dyn_boost) {
+		if (g_gpu_dyn_boosted)
+			gpu_dyn_release();
+		*low_ticks = 0;
+		return;
+	}
+
+	if (!ski_resolve_helpers())
+		return;
+
+	if (!sym_gpufreq_fix_opp) {
+		unsigned long addr = resolve_ksym("gpufreq_fix_target_opp_index");
+		if (addr)
+			sym_gpufreq_fix_opp = (fn_gpu_fix_opp_t)addr;
+	}
+	if (!sym_gpufreq_commit && krp_gpufreq_commit.kp.addr)
+		sym_gpufreq_commit = (fn_gpu_commit_t)krp_gpufreq_commit.kp.addr;
+
+	/* Re-assert upbound=0 every ~1s so POWERHAL/hyper-service cannot pin idx1 */
+	if ((*upbound_tick)++ % 20 == 0 && ski_custom_upbound)
+		ski_custom_upbound(0);
+
+	if (!ski_get_loading(&load))
+		return;
+
+	if (load >= gpu_dyn_boost_high) {
+		*low_ticks = 0;
+		if (!g_gpu_dyn_boosted) {
+			if (sym_gpufreq_fix_opp)
+				sym_gpufreq_fix_opp(0);
+			else if (sym_gpufreq_commit)
+				sym_gpufreq_commit(TARGET_GPU, 0);
+			g_gpu_dyn_boosted = true;
+		}
+	} else if (load < gpu_dyn_boost_low) {
+		if (g_gpu_dyn_boosted) {
+			if (++(*low_ticks) >= 40) { /* ~2s at 50ms poll */
+				gpu_dyn_release();
+				*low_ticks = 0;
+			}
+		}
+	} else {
+		*low_ticks = 0;
+	}
+}
+
 static int guardian_thread_fn(void *unused)
 {
+	unsigned int gpu_upbound_tick = 0;
+	unsigned int gpu_low_ticks = 0;
+
 	while (!kthread_should_stop()) {
 		if (!atomic_read(&oc_mt6789_suspended)) {
 			mutex_lock(&oc_lock);
@@ -1453,8 +1568,25 @@ static int guardian_thread_fn(void *unused)
 				}
 			}
 			mutex_unlock(&oc_lock);
+			gpu_dyn_boost_tick(&gpu_upbound_tick, &gpu_low_ticks);
 		}
-		msleep_interruptible(GUARDIAN_POLL_MS);
+		{
+			unsigned int poll_ms = guardian_poll_ms;
+			bool any_active = (g_gpu_oc_active && gpu_dyn_boost) ||
+				(g_ll_have_orig && cpu_ll_target_khz) ||
+				(g_b_have_orig && cpu_b_target_khz) ||
+				g_ll_requested_min_khz || g_b_requested_min_khz ||
+				g_prime_requested_min_khz;
+			unsigned int pi;
+			for (pi = 0; !any_active && pi < cpu_policy_count; pi++)
+				if (cpu_policy_have_orig[pi] && cpu_policy_targets[pi])
+					any_active = true;
+			if (poll_ms < 20)
+				poll_ms = 20;
+			if (poll_ms > 500)
+				poll_ms = 500;
+			msleep_interruptible(any_active ? poll_ms : GUARDIAN_IDLE_MS);
+		}
 	}
 	return 0;
 }
@@ -1622,15 +1754,11 @@ MODULE_PARM_DESC(cpu_stats_refresh, "Write 1=little / 2=big to rebuild that clus
  * ------------------------------------------------------------------------- */
 
 typedef unsigned int (*fn_ski_cur_t)(enum gpufreq_target);
-typedef bool (*fn_ski_loading_t)(unsigned int *);
-typedef bool (*fn_ski_limit_t)(unsigned int);
 typedef bool (*fn_ski_bottom_t)(unsigned long *);
 typedef bool (*fn_ski_ceiling_t)(int *);
 
 static fn_ski_cur_t ski_cur_freq;
-static fn_ski_loading_t ski_get_loading;
 static fn_ski_limit_t ski_custom_boost;
-static fn_ski_limit_t ski_custom_upbound;
 static fn_ski_bottom_t ski_get_bottom;
 static fn_ski_ceiling_t ski_get_ceiling;
 static struct kobject *ski_kobj;
@@ -2167,6 +2295,7 @@ static void __exit oc_mt6789_exit(void)
 		g_guardian_thread = NULL;
 	}
 
+	gpu_dyn_release();
 	mutex_lock(&oc_lock);
 	g_gpu_oc_active = false;
 	mutex_unlock(&oc_lock);
