@@ -1664,6 +1664,7 @@ typedef bool (*fn_ski_limit_t)(unsigned int);
 typedef bool (*fn_ski_ceiling_t)(int *);
 static fn_ski_loading_t ski_get_loading;
 static fn_ski_limit_t   ski_custom_upbound;
+static fn_ski_limit_t   ski_custom_boost;
 static fn_ski_ceiling_t ski_get_ceiling;
 static __nocfi bool ski_resolve_helpers(void);
 
@@ -2234,7 +2235,6 @@ typedef unsigned int (*fn_ski_cur_t)(enum gpufreq_target);
 typedef bool (*fn_ski_bottom_t)(unsigned long *);
 
 static fn_ski_cur_t ski_cur_freq;
-static fn_ski_limit_t ski_custom_boost;
 static fn_ski_bottom_t ski_get_bottom;
 static struct kobject *ski_kobj;
 static struct kobject *cpu_policy_kobj;
