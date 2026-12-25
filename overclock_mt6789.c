@@ -21,6 +21,12 @@
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
 #include <linux/platform_device.h>
+#include <linux/fs.h>
+#include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/cpumask.h>
+#include <linux/jiffies.h>
+#include <linux/ctype.h>
 
 static atomic_t oc_mt6789_suspended = ATOMIC_INIT(0);
 
@@ -144,16 +150,21 @@ MODULE_PARM_DESC(gpu_target_vsram, "GPU vsram mV*100 (0=same as volt)");
 module_param_string(gpu_oc_result, gpu_oc_result, sizeof(gpu_oc_result), 0444);
 MODULE_PARM_DESC(gpu_oc_result, "GPU OC status (read-only)");
 
-/* Optional kernel-level dynamic GPU boost to idx0 (off by default). */
+/* Optional kernel-level dynamic GPU boost to idx0 (off by default).
+ * Safe single-owner design: userspace only flips atomic_t gpu_dyn_boost_req;
+ * guardian_thread_fn owns all gpufreq calls under g_gpu_dyn_lock, and every
+ * symbol lookup runs AT MOST ONCE (never register_kprobe in a polling loop!). */
+static DEFINE_MUTEX(g_gpu_dyn_lock);
+static atomic_t     g_gpu_dyn_want = ATOMIC_INIT(0);
 static unsigned int gpu_dyn_boost;
 static unsigned int gpu_dyn_boost_high = 75;
 static unsigned int gpu_dyn_boost_low  = 45;
 static bool         g_gpu_dyn_boosted;
+static bool         g_gpu_fix_opp_probed;
+static bool         g_ski_helpers_probed;
 
 typedef int (*fn_gpu_fix_opp_t)(int);
-typedef int (*fn_gpu_commit_t)(enum gpufreq_target, int);
 static fn_gpu_fix_opp_t sym_gpufreq_fix_opp;
-static fn_gpu_commit_t  sym_gpufreq_commit;
 
 static void gpu_dyn_release(void);
 
@@ -165,13 +176,12 @@ static int gpu_dyn_boost_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 	gpu_dyn_boost = v ? 1 : 0;
-	if (!gpu_dyn_boost)
-		gpu_dyn_release();
+	atomic_set(&g_gpu_dyn_want, gpu_dyn_boost);
 	return 0;
 }
 static int gpu_dyn_boost_get(char *buf, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "%u\n", gpu_dyn_boost);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", atomic_read(&g_gpu_dyn_want));
 }
 static const struct kernel_param_ops gpu_dyn_boost_ops = {
 	.set = gpu_dyn_boost_set,
@@ -183,6 +193,100 @@ module_param(gpu_dyn_boost_high, uint, 0644);
 MODULE_PARM_DESC(gpu_dyn_boost_high, "GPU load % threshold to enter idx0 boost (default 75)");
 module_param(gpu_dyn_boost_low, uint, 0644);
 MODULE_PARM_DESC(gpu_dyn_boost_low, "GPU load % threshold to exit idx0 boost (default 45)");
+
+/* Optional kernel-level dynamic DDR / memory bus boost (mtk-dvfsrc, off by default).
+ * Safe single-owner design: userspace only flips atomic_t g_ddr_dyn_want;
+ * guardian_thread_fn owns all VFS reads/writes under g_ddr_dyn_lock, and
+ * probes candidate sysfs nodes AT MOST ONCE. Zero guessed kernel symbols
+ * and zero CFI risk on Android 16 (Linux 6.12). */
+static DEFINE_MUTEX(g_ddr_dyn_lock);
+static atomic_t     g_ddr_dyn_want = ATOMIC_INIT(0);
+static unsigned int ddr_dyn_boost;
+static unsigned int ddr_dyn_boost_high = 75;
+static unsigned int ddr_dyn_boost_low  = 45;
+static unsigned long ddr_boost_freq;
+static char         ddr_dyn_status[128] = "disabled";
+
+static bool         g_ddr_path_probed;
+static bool         g_ddr_is_opp_index;
+static char         g_ddr_node_path[160];
+static char         g_ddr_max_path[160];
+static char         g_ddr_orig_val[32];
+static unsigned long g_ddr_target_hz;
+static bool         g_ddr_dyn_boosted;
+
+static int ddr_dyn_boost_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	ddr_dyn_boost = v ? 1 : 0;
+	atomic_set(&g_ddr_dyn_want, ddr_dyn_boost);
+	return 0;
+}
+static int ddr_dyn_boost_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", atomic_read(&g_ddr_dyn_want));
+}
+static const struct kernel_param_ops ddr_dyn_boost_ops = {
+	.set = ddr_dyn_boost_set,
+	.get = ddr_dyn_boost_get,
+};
+module_param_cb(ddr_dyn_boost, &ddr_dyn_boost_ops, &ddr_dyn_boost, 0644);
+MODULE_PARM_DESC(ddr_dyn_boost, "1=dynamic DDR/memory bus boost when GPU load>=high, restore when load<low (default 0)");
+module_param(ddr_dyn_boost_high, uint, 0644);
+MODULE_PARM_DESC(ddr_dyn_boost_high, "GPU load % threshold to boost DDR (default 75)");
+module_param(ddr_dyn_boost_low, uint, 0644);
+MODULE_PARM_DESC(ddr_dyn_boost_low, "GPU load % threshold to release DDR (default 45)");
+module_param(ddr_boost_freq, ulong, 0644);
+MODULE_PARM_DESC(ddr_boost_freq, "DDR boost freq in Hz (0=auto read max_freq from dvfsrc devfreq)");
+module_param_string(ddr_dyn_status, ddr_dyn_status, sizeof(ddr_dyn_status), 0444);
+MODULE_PARM_DESC(ddr_dyn_status, "DDR dynamic boost status (read-only)");
+
+/* Optional kernel-level task scheduler automation (off by default).
+ * Safe kthread design (no atomic-context tracepoint hooks):
+ * guardian_thread_fn scans matching tasks every ~2s under rcu_read_lock(),
+ * grabs task references with get_task_struct(), drops RCU lock, then applies
+ * cpumask affinity and nice priority safely via standard GKI 6.12 APIs. */
+static DEFINE_MUTEX(g_sched_boost_lock);
+static atomic_t     g_sched_boost_want = ATOMIC_INIT(0);
+static unsigned int sched_boost_enable;
+static char         sched_boost_targets[256] = "";
+static char         sched_boost_cpus[32] = "6-7";
+static int          sched_boost_nice = -10;
+static char         sched_boost_status[128] = "disabled";
+
+static int sched_boost_enable_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	sched_boost_enable = v ? 1 : 0;
+	atomic_set(&g_sched_boost_want, sched_boost_enable);
+	return 0;
+}
+static int sched_boost_enable_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n", atomic_read(&g_sched_boost_want));
+}
+static const struct kernel_param_ops sched_boost_enable_ops = {
+	.set = sched_boost_enable_set,
+	.get = sched_boost_enable_get,
+};
+module_param_cb(sched_boost_enable, &sched_boost_enable_ops, &sched_boost_enable, 0644);
+MODULE_PARM_DESC(sched_boost_enable, "1=auto-pin matching processes to sched_boost_cpus & set nice (default 0)");
+module_param_string(sched_boost_targets, sched_boost_targets, sizeof(sched_boost_targets), 0644);
+MODULE_PARM_DESC(sched_boost_targets, "Comma-separated task comm substrings (case-insensitive, default empty)");
+module_param_string(sched_boost_cpus, sched_boost_cpus, sizeof(sched_boost_cpus), 0644);
+MODULE_PARM_DESC(sched_boost_cpus, "Target CPU list/range for matched tasks (default 6-7)");
+module_param(sched_boost_nice, int, 0644);
+MODULE_PARM_DESC(sched_boost_nice, "Target nice value for matched tasks (-20..19, default -10)");
+module_param_string(sched_boost_status, sched_boost_status, sizeof(sched_boost_status), 0444);
+MODULE_PARM_DESC(sched_boost_status, "Scheduler task automation status (read-only)");
 
 static DEFINE_MUTEX(oc_lock);
 
@@ -474,6 +578,8 @@ static int gpu_oc_apply_set(const char *val, const struct kernel_param *kpp)
 	}
 
 	if (gpu_target_khz == 0) {
+		atomic_set(&g_gpu_dyn_want, 0);
+		gpu_dyn_boost = 0;
 		cancel_delayed_work_sync(&g_gpu_pll_work);
 		gpu_dyn_release();
 		gpu_restore_working_table();
@@ -1473,11 +1579,13 @@ static void guardian_check_one(unsigned int rep_cpu, unsigned int target_khz,
 
 typedef bool (*fn_ski_loading_t)(unsigned int *);
 typedef bool (*fn_ski_limit_t)(unsigned int);
+typedef bool (*fn_ski_ceiling_t)(int *);
 static fn_ski_loading_t ski_get_loading;
 static fn_ski_limit_t   ski_custom_upbound;
+static fn_ski_ceiling_t ski_get_ceiling;
 static __nocfi bool ski_resolve_helpers(void);
 
-static __nocfi void gpu_dyn_release(void)
+static __nocfi void gpu_dyn_release_locked(void)
 {
 	if (!g_gpu_dyn_boosted)
 		return;
@@ -1486,60 +1594,435 @@ static __nocfi void gpu_dyn_release(void)
 	g_gpu_dyn_boosted = false;
 }
 
+static __nocfi void gpu_dyn_release(void)
+{
+	mutex_lock(&g_gpu_dyn_lock);
+	gpu_dyn_release_locked();
+	mutex_unlock(&g_gpu_dyn_lock);
+}
+
 static __nocfi void gpu_dyn_boost_tick(unsigned int *upbound_tick, unsigned int *low_ticks)
 {
 	unsigned int load = 0;
+	unsigned int high = gpu_dyn_boost_high;
+	unsigned int low  = gpu_dyn_boost_low;
+	int ceil_idx = 0;
 
-	if (!g_gpu_oc_active || !gpu_dyn_boost) {
-		if (g_gpu_dyn_boosted)
-			gpu_dyn_release();
+	mutex_lock(&g_gpu_dyn_lock);
+
+	if (!g_gpu_oc_active || !atomic_read(&g_gpu_dyn_want)) {
+		gpu_dyn_release_locked();
 		*low_ticks = 0;
-		return;
+		*upbound_tick = 0;
+		goto out;
 	}
 
-	if (!ski_resolve_helpers())
-		return;
-
-	if (!sym_gpufreq_fix_opp) {
-		unsigned long addr = resolve_ksym("gpufreq_fix_target_opp_index");
-		if (addr)
+	/* Probe symbols AT MOST ONCE — never call register_kprobe in a 50ms loop! */
+	if (!g_ski_helpers_probed) {
+		g_ski_helpers_probed = true;
+		ski_resolve_helpers();
+	}
+	if (!g_gpu_fix_opp_probed) {
+		unsigned long addr;
+		g_gpu_fix_opp_probed = true;
+		addr = resolve_ksym("gpufreq_fix_target_opp_index");
+		if (addr) {
 			sym_gpufreq_fix_opp = (fn_gpu_fix_opp_t)addr;
+			pr_info("oc_mt6789: resolved gpufreq_fix_target_opp_index\n");
+		} else {
+			pr_warn("oc_mt6789: gpufreq_fix_target_opp_index not found; using upbound=0 only\n");
+		}
 	}
-	if (!sym_gpufreq_commit && krp_gpufreq_commit.kp.addr)
-		sym_gpufreq_commit = (fn_gpu_commit_t)krp_gpufreq_commit.kp.addr;
 
-	/* Re-assert upbound=0 every ~1s so POWERHAL/hyper-service cannot pin idx1 */
-	if ((*upbound_tick)++ % 20 == 0 && ski_custom_upbound)
-		ski_custom_upbound(0);
+	/* Keep upbound=0 only when ceiling drifted off 0 (checked every ~2s) */
+	if ((*upbound_tick)++ % 40 == 0 && ski_custom_upbound) {
+		if (!ski_get_ceiling || !ski_get_ceiling(&ceil_idx) || ceil_idx != 0)
+			ski_custom_upbound(0);
+	}
+
+	if (!ski_get_loading || !sym_gpufreq_fix_opp)
+		goto out;
 
 	if (!ski_get_loading(&load))
-		return;
+		goto out;
 
-	if (load >= gpu_dyn_boost_high) {
+	if (high > 100) high = 100;
+	if (low >= high) low = high > 20 ? high - 20 : 0;
+
+	if (load >= high) {
 		*low_ticks = 0;
 		if (!g_gpu_dyn_boosted) {
-			if (sym_gpufreq_fix_opp)
-				sym_gpufreq_fix_opp(0);
-			else if (sym_gpufreq_commit)
-				sym_gpufreq_commit(TARGET_GPU, 0);
+			sym_gpufreq_fix_opp(0);
 			g_gpu_dyn_boosted = true;
 		}
-	} else if (load < gpu_dyn_boost_low) {
+	} else if (load < low) {
 		if (g_gpu_dyn_boosted) {
 			if (++(*low_ticks) >= 40) { /* ~2s at 50ms poll */
-				gpu_dyn_release();
+				gpu_dyn_release_locked();
 				*low_ticks = 0;
 			}
 		}
 	} else {
 		*low_ticks = 0;
 	}
+
+out:
+	mutex_unlock(&g_gpu_dyn_lock);
+}
+
+/* ---- Dynamic DDR / Memory Bus Boost (mtk-dvfsrc via VFS) ---- */
+
+static int oc_vfs_read_str(const char *path, char *buf, size_t bufsz)
+{
+	struct file *f;
+	loff_t pos = 0;
+	ssize_t n;
+
+	if (!buf || bufsz < 2)
+		return -EINVAL;
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	n = kernel_read(f, buf, bufsz - 1, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		return (int)n;
+	buf[n] = '\0';
+	strim(buf);
+	return (int)n;
+}
+
+static int oc_vfs_write_str(const char *path, const char *val)
+{
+	struct file *f;
+	loff_t pos = 0;
+	size_t len = strlen(val);
+	ssize_t n;
+
+	f = filp_open(path, O_WRONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	n = kernel_write(f, val, len, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		return (int)n;
+	return (n == (ssize_t)len) ? 0 : -EIO;
+}
+
+static void ddr_probe_node_locked(void)
+{
+	static const char *const devfreq_dirs[] = {
+		"/sys/class/devfreq/mtk-dvfsrc-devfreq",
+		"/sys/devices/platform/10012000.dvfsrc/mtk-dvfsrc-devfreq/devfreq/mtk-dvfsrc-devfreq",
+		"/sys/devices/platform/soc/10012000.dvfsrc/mtk-dvfsrc-devfreq/devfreq/mtk-dvfsrc-devfreq",
+	};
+	char tmp[32];
+	unsigned int i;
+
+	g_ddr_path_probed = true;
+	g_ddr_node_path[0] = '\0';
+	g_ddr_max_path[0] = '\0';
+	g_ddr_orig_val[0] = '\0';
+	g_ddr_target_hz = 0;
+	g_ddr_is_opp_index = false;
+
+	for (i = 0; i < ARRAY_SIZE(devfreq_dirs); i++) {
+		char min_p[160], max_p[160];
+
+		snprintf(min_p, sizeof(min_p), "%s/min_freq", devfreq_dirs[i]);
+		snprintf(max_p, sizeof(max_p), "%s/max_freq", devfreq_dirs[i]);
+		if (oc_vfs_read_str(min_p, tmp, sizeof(tmp)) > 0) {
+			sized_strscpy(g_ddr_node_path, min_p, sizeof(g_ddr_node_path));
+			sized_strscpy(g_ddr_max_path, max_p, sizeof(g_ddr_max_path));
+			sized_strscpy(g_ddr_orig_val, tmp, sizeof(g_ddr_orig_val));
+			if (oc_vfs_read_str(max_p, tmp, sizeof(tmp)) > 0) {
+				unsigned long hz = 0;
+				if (!kstrtoul(tmp, 10, &hz) && hz > 0)
+					g_ddr_target_hz = hz;
+			}
+			scnprintf(ddr_dyn_status, sizeof(ddr_dyn_status),
+				"ready (devfreq max=%lu)", g_ddr_target_hz);
+			pr_info("oc_mt6789: DDR devfreq node=%s orig=%s max=%lu\n",
+				g_ddr_node_path, g_ddr_orig_val, g_ddr_target_hz);
+			return;
+		}
+	}
+
+	/* Fallback: helio-dvfsrc OPP index node (0=max, -1=release) */
+	if (oc_vfs_read_str("/sys/kernel/helio-dvfsrc/dvfsrc_force_vcore_dvfs_opp",
+			    tmp, sizeof(tmp)) >= 0) {
+		sized_strscpy(g_ddr_node_path,
+			"/sys/kernel/helio-dvfsrc/dvfsrc_force_vcore_dvfs_opp",
+			sizeof(g_ddr_node_path));
+		g_ddr_is_opp_index = true;
+		sized_strscpy(ddr_dyn_status, "ready (opp_index)", sizeof(ddr_dyn_status));
+		pr_info("oc_mt6789: DDR fallback node=%s\n", g_ddr_node_path);
+		return;
+	}
+
+	sized_strscpy(ddr_dyn_status, "node not found", sizeof(ddr_dyn_status));
+	pr_warn("oc_mt6789: no mtk-dvfsrc node found; DDR boost idle\n");
+}
+
+static void ddr_dyn_release_locked(void)
+{
+	int ret;
+
+	if (!g_ddr_dyn_boosted || !g_ddr_node_path[0]) {
+		g_ddr_dyn_boosted = false;
+		return;
+	}
+	if (g_ddr_is_opp_index) {
+		ret = oc_vfs_write_str(g_ddr_node_path, "-1\n");
+	} else {
+		char restore_buf[36];
+		if (!g_ddr_orig_val[0]) {
+			g_ddr_dyn_boosted = false;
+			return;
+		}
+		snprintf(restore_buf, sizeof(restore_buf), "%s\n", g_ddr_orig_val);
+		ret = oc_vfs_write_str(g_ddr_node_path, restore_buf);
+	}
+	g_ddr_dyn_boosted = false;
+	if (ret)
+		scnprintf(ddr_dyn_status, sizeof(ddr_dyn_status), "release error %d", ret);
+	else
+		sized_strscpy(ddr_dyn_status, "active (idle)", sizeof(ddr_dyn_status));
+}
+
+static void ddr_dyn_release(void)
+{
+	mutex_lock(&g_ddr_dyn_lock);
+	ddr_dyn_release_locked();
+	mutex_unlock(&g_ddr_dyn_lock);
+}
+
+static void ddr_dyn_boost_tick(unsigned int *low_ticks)
+{
+	unsigned int load = 0;
+	unsigned int high = ddr_dyn_boost_high;
+	unsigned int low  = ddr_dyn_boost_low;
+
+	mutex_lock(&g_ddr_dyn_lock);
+
+	if (!atomic_read(&g_ddr_dyn_want)) {
+		ddr_dyn_release_locked();
+		*low_ticks = 0;
+		sized_strscpy(ddr_dyn_status, "disabled", sizeof(ddr_dyn_status));
+		goto out;
+	}
+
+	if (!g_ddr_path_probed)
+		ddr_probe_node_locked();
+	if (!g_ddr_node_path[0])
+		goto out;
+
+	/* Ensure GPU load reader is resolved at most once even if gpu_dyn_boost=0 */
+	if (!g_ski_helpers_probed) {
+		g_ski_helpers_probed = true;
+		ski_resolve_helpers();
+	}
+	if (!ski_get_loading || !ski_get_loading(&load))
+		goto out;
+
+	if (high > 100) high = 100;
+	if (low >= high) low = high > 20 ? high - 20 : 0;
+
+	if (load >= high) {
+		*low_ticks = 0;
+		if (!g_ddr_dyn_boosted) {
+			int ret;
+			if (g_ddr_is_opp_index) {
+				ret = oc_vfs_write_str(g_ddr_node_path, "0\n");
+			} else {
+				unsigned long hz = ddr_boost_freq ? ddr_boost_freq : g_ddr_target_hz;
+				char val_buf[32];
+				if (!hz) {
+					sized_strscpy(ddr_dyn_status, "max_freq unavailable",
+						sizeof(ddr_dyn_status));
+					goto out;
+				}
+				/* Refresh original min_freq right before boosting */
+				if (oc_vfs_read_str(g_ddr_node_path, val_buf, sizeof(val_buf)) > 0)
+					sized_strscpy(g_ddr_orig_val, val_buf, sizeof(g_ddr_orig_val));
+				snprintf(val_buf, sizeof(val_buf), "%lu\n", hz);
+				ret = oc_vfs_write_str(g_ddr_node_path, val_buf);
+			}
+			if (!ret) {
+				g_ddr_dyn_boosted = true;
+				scnprintf(ddr_dyn_status, sizeof(ddr_dyn_status),
+					"active (boosted load=%u%%)", load);
+			} else {
+				scnprintf(ddr_dyn_status, sizeof(ddr_dyn_status),
+					"boost error %d", ret);
+			}
+		}
+	} else if (load < low) {
+		if (g_ddr_dyn_boosted && ++(*low_ticks) >= 40) { /* ~2s at 50ms poll */
+			ddr_dyn_release_locked();
+			*low_ticks = 0;
+		}
+	} else {
+		*low_ticks = 0;
+	}
+
+out:
+	mutex_unlock(&g_ddr_dyn_lock);
+}
+
+/* ---- Scheduler & Task Automation (kthread, safe RCU + refcount) ---- */
+
+#define SCHED_BOOST_MAX_MATCHES 16
+
+static bool oc_str_icontains(const char *haystack, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	const char *h;
+
+	if (!nlen)
+		return false;
+	for (h = haystack; *h; h++) {
+		size_t i = 0;
+		while (i < nlen && h[i] &&
+		       tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i]))
+			i++;
+		if (i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static bool oc_parse_cpu_mask(const char *spec, struct cpumask *out)
+{
+	char buf[32];
+	char *p = buf;
+	char *tok;
+
+	cpumask_clear(out);
+	sized_strscpy(buf, spec, sizeof(buf));
+	while ((tok = strsep(&p, ",")) != NULL) {
+		char *dash;
+		unsigned int a, b, c;
+
+		tok = strim(tok);
+		if (!*tok)
+			continue;
+		dash = strchr(tok, '-');
+		if (dash) {
+			*dash = '\0';
+			if (kstrtouint(strim(tok), 10, &a) ||
+			    kstrtouint(strim(dash + 1), 10, &b))
+				continue;
+			if (b < a) {
+				unsigned int t = a;
+				a = b;
+				b = t;
+			}
+			for (c = a; c <= b && c < nr_cpu_ids; c++)
+				cpumask_set_cpu(c, out);
+		} else {
+			if (!kstrtouint(tok, 10, &a) && a < nr_cpu_ids)
+				cpumask_set_cpu(a, out);
+		}
+	}
+	cpumask_and(out, out, cpu_online_mask);
+	return !cpumask_empty(out);
+}
+
+static bool oc_comm_matches_list(const char *comm, const char *csv)
+{
+	char buf[256];
+	char *p = buf;
+	char *tok;
+
+	if (!csv || !csv[0])
+		return false;
+	sized_strscpy(buf, csv, sizeof(buf));
+	while ((tok = strsep(&p, ",")) != NULL) {
+		tok = strim(tok);
+		if (*tok && oc_str_icontains(comm, tok))
+			return true;
+	}
+	return false;
+}
+
+static void sched_boost_tick(unsigned long *next_scan_jiffies)
+{
+	struct cpumask target_mask;
+	struct task_struct *matched[SCHED_BOOST_MAX_MATCHES];
+	struct task_struct *p;
+	int n_match = 0, i, applied = 0;
+	int nice_val;
+
+	mutex_lock(&g_sched_boost_lock);
+
+	if (!atomic_read(&g_sched_boost_want)) {
+		sized_strscpy(sched_boost_status, "disabled", sizeof(sched_boost_status));
+		goto out;
+	}
+
+	if (!time_after_eq(jiffies, *next_scan_jiffies))
+		goto out;
+	*next_scan_jiffies = jiffies + msecs_to_jiffies(2000);
+
+	if (!sched_boost_targets[0]) {
+		sized_strscpy(sched_boost_status, "targets empty", sizeof(sched_boost_status));
+		goto out;
+	}
+
+	if (!oc_parse_cpu_mask(sched_boost_cpus, &target_mask)) {
+		sized_strscpy(sched_boost_status, "invalid cpu mask", sizeof(sched_boost_status));
+		goto out;
+	}
+
+	nice_val = sched_boost_nice;
+	if (nice_val < -20) nice_val = -20;
+	if (nice_val > 19)  nice_val = 19;
+
+	/* Collect refs under RCU; NEVER call sleeping scheduler APIs under RCU. */
+	rcu_read_lock();
+	for_each_process(p) {
+		char comm[TASK_COMM_LEN];
+
+		if (n_match >= SCHED_BOOST_MAX_MATCHES)
+			break;
+		if (p->flags & (PF_KTHREAD | PF_EXITING))
+			continue;
+		get_task_comm(comm, p);
+		if (oc_comm_matches_list(comm, sched_boost_targets)) {
+			get_task_struct(p);
+			matched[n_match++] = p;
+		}
+	}
+	rcu_read_unlock();
+
+	for (i = 0; i < n_match; i++) {
+		struct task_struct *t = matched[i];
+
+		if (!(t->flags & (PF_EXITING | PF_NO_SETAFFINITY))) {
+			if (!cpumask_equal(&t->cpus_mask, &target_mask))
+				set_cpus_allowed_ptr(t, &target_mask);
+			if (task_nice(t) > nice_val)
+				set_user_nice(t, nice_val);
+			applied++;
+		}
+		put_task_struct(t);
+	}
+
+	scnprintf(sched_boost_status, sizeof(sched_boost_status),
+		"active (matched=%d applied=%d cpus=%s nice=%d)",
+		n_match, applied, sched_boost_cpus, nice_val);
+
+out:
+	mutex_unlock(&g_sched_boost_lock);
 }
 
 static int guardian_thread_fn(void *unused)
 {
 	unsigned int gpu_upbound_tick = 0;
 	unsigned int gpu_low_ticks = 0;
+	unsigned int ddr_low_ticks = 0;
+	unsigned long sched_next_jiffies = jiffies;
 
 	while (!kthread_should_stop()) {
 		if (!atomic_read(&oc_mt6789_suspended)) {
@@ -1569,10 +2052,13 @@ static int guardian_thread_fn(void *unused)
 			}
 			mutex_unlock(&oc_lock);
 			gpu_dyn_boost_tick(&gpu_upbound_tick, &gpu_low_ticks);
+			ddr_dyn_boost_tick(&ddr_low_ticks);
+			sched_boost_tick(&sched_next_jiffies);
 		}
 		{
 			unsigned int poll_ms = guardian_poll_ms;
-			bool any_active = (g_gpu_oc_active && gpu_dyn_boost) ||
+			bool any_active = (g_gpu_oc_active && atomic_read(&g_gpu_dyn_want)) ||
+				atomic_read(&g_ddr_dyn_want) ||
 				(g_ll_have_orig && cpu_ll_target_khz) ||
 				(g_b_have_orig && cpu_b_target_khz) ||
 				g_ll_requested_min_khz || g_b_requested_min_khz ||
@@ -1755,12 +2241,10 @@ MODULE_PARM_DESC(cpu_stats_refresh, "Write 1=little / 2=big to rebuild that clus
 
 typedef unsigned int (*fn_ski_cur_t)(enum gpufreq_target);
 typedef bool (*fn_ski_bottom_t)(unsigned long *);
-typedef bool (*fn_ski_ceiling_t)(int *);
 
 static fn_ski_cur_t ski_cur_freq;
 static fn_ski_limit_t ski_custom_boost;
 static fn_ski_bottom_t ski_get_bottom;
-static fn_ski_ceiling_t ski_get_ceiling;
 static struct kobject *ski_kobj;
 static struct kobject *cpu_policy_kobj;
 static unsigned int ski_custom_max_khz;
@@ -2295,7 +2779,11 @@ static void __exit oc_mt6789_exit(void)
 		g_guardian_thread = NULL;
 	}
 
+	atomic_set(&g_gpu_dyn_want, 0);
 	gpu_dyn_release();
+	atomic_set(&g_ddr_dyn_want, 0);
+	ddr_dyn_release();
+	atomic_set(&g_sched_boost_want, 0);
 	mutex_lock(&oc_lock);
 	g_gpu_oc_active = false;
 	mutex_unlock(&oc_lock);
